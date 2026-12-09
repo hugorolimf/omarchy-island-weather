@@ -216,6 +216,9 @@ Panel {
     locationSuggestions = []
     suggestionIndex = 0
     Qt.callLater(function() {
+      // The field lives in the panel body, which only exists while it is on screen.
+      var locationField = body.item ? body.item.locationInput : null
+      if (!locationField) return
       locationField.text = root.configuredLocation
       locationField.selectAll()
       locationField.forceActiveFocus()
@@ -228,11 +231,12 @@ Panel {
     savingLocationQueryStarted = false
     locationSuggestions = []
     geocodeDebounce.stop()
-    Qt.callLater(function() { if (keyCatcher) keyCatcher.forceActiveFocus() })
+    Qt.callLater(function() { if (body.item) body.item.forceActiveFocus() })
   }
 
   function commitLocation() {
-    var location = Model.locationCommit(locationField.text, locationSuggestions, suggestionIndex)
+    if (!body.item) return
+    var location = Model.locationCommit(body.item.locationInput.text, locationSuggestions, suggestionIndex)
     if (location.name === "") {
       clearLocation()
       return
@@ -282,7 +286,8 @@ Panel {
   // Debounced geocoding. Only one curl runs at a time; if the query moved on
   // while a fetch was in flight, the latest query is fetched right after.
   function requestGeocode() {
-    var query = locationField.text.trim()
+    if (!body.item) return
+    var query = body.item.locationInput.text.trim()
     if (query.length < 2) {
       locationSuggestions = []
       return
@@ -506,8 +511,10 @@ Panel {
   }
 
   // the panel's height follows its content smoothly while open (the forecast arriving or changing)
-  property real panelHeight: weatherColumn.implicitHeight
-  Behavior on panelHeight { enabled: root.opened; NumberAnimation { duration: 280; easing.type: Easing.Bezier; easing.bezierCurve: Anatomy.ease } }
+  // Size animations wait until the body has mounted, or they'd grow from zero on open.
+  property bool bodyReady: false
+  property real panelHeight: body.item ? body.item.contentHeightHint : 0
+  Behavior on panelHeight { enabled: root.opened && root.bodyReady; NumberAnimation { duration: 280; easing.type: Easing.Bezier; easing.bezierCurve: Anatomy.ease } }
 
   KeyboardPanel {
     id: panel
@@ -515,406 +522,419 @@ Panel {
     owner: root.barIdentity
     bar: root.bar
     open: root.opened
-    focusTarget: keyCatcher
+    focusTarget: body.item
     contentWidth: panel.fittedContentWidth(Style.space(460))
     contentHeight: panel.fittedContentHeight(root.panelHeight)
 
-    PanelKeyCatcher {
-      id: keyCatcher
+    // Content exists only while the panel is on screen (open or fading out).
+    // Closed it holds no memory; before, it stayed built for nothing, once per monitor.
+    Loader {
+      id: body
       anchors.fill: parent
-      blocked: root.editingLocation
-      onReturnRequested: root.startEditingLocation()
-      onCloseRequested: root.close()
-      onTabRequested: function(direction) { root.switchPanel(direction) }
+      active: panel.visible
+      onLoaded: Qt.callLater(function() { root.bodyReady = body.status === Loader.Ready })
+      onActiveChanged: if (!active) root.bodyReady = false
 
-      Flickable {
-        id: weatherScroll
+      sourceComponent: PanelKeyCatcher {
+        id: keyCatcher
         anchors.fill: parent
-        contentWidth: width
-        contentHeight: weatherColumn.implicitHeight
-        clip: true
-        boundsBehavior: Flickable.StopAtBounds
-        interactive: contentHeight > height
+        readonly property real contentHeightHint: weatherColumn.implicitHeight
+        // The search field, filled, focused and read by root's location functions.
+        readonly property var locationInput: locationField
+        blocked: root.editingLocation
+        onReturnRequested: root.startEditingLocation()
+        onCloseRequested: root.close()
+        onTabRequested: function(direction) { root.switchPanel(direction) }
 
-        Column {
-          id: weatherColumn
-          width: weatherScroll.width
-          spacing: Style.space(14)
-
-          // ---- Hero: stroke figure + temperature on the left; place,
-          //      condition and the three readings stacked on the right.
-          Item {
-            width: parent.width
-            height: Math.max(heroLeft.height, heroRight.height)
-
-            Row {
-              id: heroLeft
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(14)
-
-              AnatomyIcon {
-                id: heroIcon
-                anchors.verticalCenter: parent.verticalCenter
-                path: root.shapeFor(root.label)
-                size: Style.space(56)
-                strokeWidth: 1.1
-                color: Anatomy.hi
-                opacity: root.label !== "" ? 1 : 0.4
-              }
-
-              Row {
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(2)
-
-                Text {
-                  id: tempBig
-                  textFormat: Text.PlainText
-                  text: root.reportTempNum || "—"
-                  color: Anatomy.strong
-                  font.family: Anatomy.sans
-                  // Hero read-out, deliberately outside the Style.font.* scale.
-                  font.pixelSize: Math.round(Style.space(46))
-                  font.weight: Font.Light
-                }
-                Text {
-                  textFormat: Text.PlainText
-                  text: root.current ? root.tempUnit : ""
-                  color: Anatomy.muted
-                  font.family: Anatomy.sans
-                  font.pixelSize: Style.font.subtitle
-                  anchors.top: tempBig.top
-                  anchors.topMargin: Style.space(8)
-                }
-              }
-            }
-
-            Column {
-              id: heroRight
-              width: Math.max(weatherStats.implicitWidth, Style.space(190))
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(8)
-
-              // Place: click (or Enter) to search another city.
-              Item {
-                visible: !root.editingLocation && root.reportLocation !== ""
-                width: parent.width
-                height: placeRow.implicitHeight
-
-                Row {
-                  id: placeRow
-                  anchors.right: parent.right
-                  spacing: Style.space(6)
-
-                  AnatomyIcon {
-                    anchors.verticalCenter: parent.verticalCenter
-                    path: Anatomy.icons.pin
-                    size: Style.font.subtitle
-                    color: placeMouse.containsMouse ? Anatomy.strong : Anatomy.mid
-                  }
-                  Text {
-                    textFormat: Text.PlainText
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: root.reportLocation || ""
-                    color: placeMouse.containsMouse ? Anatomy.strong : Anatomy.text
-                    font.family: Anatomy.sans
-                    font.pixelSize: Style.font.body
-                    font.weight: Font.Medium
-                  }
-                }
-
-                MouseArea {
-                  id: placeMouse
-                  x: placeRow.x
-                  width: placeRow.width
-                  height: parent.height
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.startEditingLocation()
-                }
-
-                PanelToolTip {
-                  visible: placeMouse.containsMouse
-                  text: Strings.T("Trocar a cidade")
-                }
-              }
-
-              Row {
-                visible: root.editingLocation
-                anchors.right: parent.right
-                spacing: Style.space(6)
-
-                TextField {
-                  id: locationField
-                  width: Style.space(190)
-                  enabled: !root.savingLocation
-                  placeholderText: Strings.T("Buscar cidade")
-                  font.family: Anatomy.sans
-
-                  onTextChanged: if (root.editingLocation && !root.savingLocation) geocodeDebounce.restart()
-
-                  Keys.onPressed: function(event) {
-                    if (event.key === Qt.Key_Escape) {
-                      root.cancelEditingLocation()
-                      event.accepted = true
-                    } else if (event.key === Qt.Key_Down) {
-                      if (root.suggestionIndex < root.locationSuggestions.length - 1) root.suggestionIndex++
-                      event.accepted = true
-                    } else if (event.key === Qt.Key_Up) {
-                      if (root.suggestionIndex > 0) root.suggestionIndex--
-                      event.accepted = true
-                    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                      root.commitLocation()
-                      event.accepted = true
-                    }
-                  }
-                }
-
-                // Clear back to IP auto-detect. While a committed location is
-                // loading, this same compact affordance becomes a spinner.
-                PanelActionButton {
-                  anchors.verticalCenter: parent.verticalCenter
-                  enabled: !root.savingLocation
-                  tooltipText: root.savingLocation ? "" : Strings.T("Usar a localização automática")
-                  foreground: Anatomy.mid
-                  onClicked: root.clearLocation()
-
-                  AnatomyIcon {
-                    anchors.centerIn: parent
-                    path: root.savingLocation ? Anatomy.icons.refresh : Anatomy.icons.close
-                    size: Style.font.subtitle
-                    color: Anatomy.text
-
-                    RotationAnimator on rotation {
-                      running: root.savingLocation
-                      from: 0; to: 360
-                      duration: 800
-                      loops: Animation.Infinite
-                      alwaysRunToEnd: true
-                    }
-                  }
-                }
-              }
-
-              Text {
-                textFormat: Text.PlainText
-                visible: text !== ""
-                anchors.right: parent.right
-                text: root.reportCondition
-                color: Anatomy.strong
-                font.family: Anatomy.sans
-                font.pixelSize: Style.font.subtitle
-              }
-
-              Row {
-                id: weatherStats
-                visible: !!root.current
-                anchors.right: parent.right
-                spacing: Style.space(20)
-
-                Stat { label: Strings.T("SENSAÇÃO"); value: root.reportFeels }
-                Stat { label: Strings.T("UMIDADE"); value: root.reportHumidity }
-                Stat { label: Strings.T("VENTO"); value: root.reportWind }
-              }
-            }
-          }
-
-          // ---- Geocoding suggestions while the location is being edited.
-          Column {
-            visible: root.editingLocation && !root.savingLocation && root.locationSuggestions.length > 0
-            width: parent.width
-            spacing: 0
-
-            Repeater {
-              model: root.locationSuggestions
-
-              CursorSurface {
-                required property var modelData
-                required property int index
-                width: parent.width
-                implicitHeight: suggestionRow.implicitHeight + Style.space(12)
-                hasCursor: index === root.suggestionIndex
-
-                Row {
-                  id: suggestionRow
-                  anchors.left: parent.left
-                  anchors.leftMargin: Style.space(10)
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(8)
-
-                  AnatomyIcon {
-                    anchors.verticalCenter: parent.verticalCenter
-                    path: Anatomy.icons.pin
-                    size: Style.font.body
-                    color: index === root.suggestionIndex ? Anatomy.hi : Anatomy.mid
-                  }
-                  Text {
-                    textFormat: Text.PlainText
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: modelData.name
-                    color: index === root.suggestionIndex ? Anatomy.strong : Anatomy.text
-                    font.family: Anatomy.sans
-                    font.pixelSize: Style.font.body
-                  }
-                  Text {
-                    textFormat: Text.PlainText
-                    visible: text !== ""
-                    text: modelData.description
-                    color: Anatomy.muted
-                    font.family: Anatomy.sans
-                    font.pixelSize: Style.font.bodySmall
-                    anchors.verticalCenter: parent.verticalCenter
-                  }
-                }
-
-                MouseArea {
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onPositionChanged: root.suggestionIndex = index
-                  onClicked: root.pickSuggestion(modelData)
-                }
-              }
-            }
-          }
-
-          Text {
-            textFormat: Text.PlainText
-            visible: !root.current
-            text: Strings.T("Buscando a previsão…")
-            color: Anatomy.muted
-            font.family: Anatomy.sans
-            font.pixelSize: Style.font.bodySmall
-          }
-
-          // ---- Next hours.
-          PanelSeparator {
-            visible: root.hourly.length > 0
-          }
+        Flickable {
+          id: weatherScroll
+          anchors.fill: parent
+          contentWidth: width
+          contentHeight: weatherColumn.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          interactive: contentHeight > height
 
           Column {
-            visible: root.hourly.length > 0
-            width: parent.width
-            spacing: Style.space(10)
+            id: weatherColumn
+            width: weatherScroll.width
+            spacing: Style.space(14)
 
-            PanelSectionHeader {
-              text: Strings.T("PRÓXIMAS HORAS")
-            }
-
-            Row {
-              id: hourRow
+            // ---- Hero: stroke figure + temperature on the left; place,
+            //      condition and the three readings stacked on the right.
+            Item {
               width: parent.width
-              readonly property real cellWidth: root.hourly.length > 0 ? width / root.hourly.length : 0
+              height: Math.max(heroLeft.height, heroRight.height)
 
-              Repeater {
-                model: root.hourly
+              Row {
+                id: heroLeft
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(14)
 
-                Column {
-                  required property var modelData
-                  width: hourRow.cellWidth
-                  spacing: Style.space(5)
+                AnatomyIcon {
+                  id: heroIcon
+                  anchors.verticalCenter: parent.verticalCenter
+                  path: root.shapeFor(root.label)
+                  size: Style.space(56)
+                  strokeWidth: 1.1
+                  color: Anatomy.hi
+                  opacity: root.label !== "" ? 1 : 0.4
+                }
+
+                Row {
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(2)
 
                   Text {
+                    id: tempBig
                     textFormat: Text.PlainText
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: modelData.hour
-                    color: Anatomy.muted
-                    font.family: Anatomy.mono
-                    font.pixelSize: Style.font.caption
-                  }
-                  AnatomyIcon {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    path: root.shapeFor(modelData.icon)
-                    size: Style.font.heading
-                    strokeWidth: 1.3
-                    color: Anatomy.hi
-                  }
-                  Text {
-                    textFormat: Text.PlainText
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: (root.useImperial ? modelData.tempF : modelData.tempC) + "°"
+                    text: root.reportTempNum || "—"
                     color: Anatomy.strong
-                    font.family: Anatomy.mono
-                    font.pixelSize: Style.font.bodySmall
-                    font.weight: Font.Medium
+                    font.family: Anatomy.sans
+                    // Hero read-out, deliberately outside the Style.font.* scale.
+                    font.pixelSize: Math.round(Style.space(46))
+                    font.weight: Font.Light
+                  }
+                  Text {
+                    textFormat: Text.PlainText
+                    text: root.current ? root.tempUnit : ""
+                    color: Anatomy.muted
+                    font.family: Anatomy.sans
+                    font.pixelSize: Style.font.subtitle
+                    anchors.top: tempBig.top
+                    anchors.topMargin: Style.space(8)
                   }
                 }
               }
-            }
-          }
 
-          // ---- Next days: icon left of the day name and max/min.
-          PanelSeparator {
-            visible: root.forecastDays.length > 0
-          }
+              Column {
+                id: heroRight
+                width: Math.max(weatherStats.implicitWidth, Style.space(190))
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(8)
 
-          Column {
-            visible: root.forecastDays.length > 0
-            width: parent.width
-            spacing: Style.space(10)
-
-            PanelSectionHeader {
-              text: Strings.T("PRÓXIMOS DIAS")
-            }
-
-            Row {
-              id: forecastRow
-              width: parent.width
-              readonly property real cellWidth: root.forecastDays.length > 0 ? width / root.forecastDays.length : 0
-
-              Repeater {
-                model: root.forecastDays
-
+                // Place: click (or Enter) to search another city.
                 Item {
-                  required property var modelData
-                  required property int index
-                  width: forecastRow.cellWidth
-                  height: dayCell.height
+                  visible: !root.editingLocation && root.reportLocation !== ""
+                  width: parent.width
+                  height: placeRow.implicitHeight
 
                   Row {
-                    id: dayCell
-                    spacing: Style.space(10)
+                    id: placeRow
+                    anchors.right: parent.right
+                    spacing: Style.space(6)
 
                     AnatomyIcon {
                       anchors.verticalCenter: parent.verticalCenter
-                      path: root.shapeFor(root.dayIcon(modelData))
-                      size: Style.font.display
+                      path: Anatomy.icons.pin
+                      size: Style.font.subtitle
+                      color: placeMouse.containsMouse ? Anatomy.strong : Anatomy.mid
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: root.reportLocation || ""
+                      color: placeMouse.containsMouse ? Anatomy.strong : Anatomy.text
+                      font.family: Anatomy.sans
+                      font.pixelSize: Style.font.body
+                      font.weight: Font.Medium
+                    }
+                  }
+
+                  MouseArea {
+                    id: placeMouse
+                    x: placeRow.x
+                    width: placeRow.width
+                    height: parent.height
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.startEditingLocation()
+                  }
+
+                  PanelToolTip {
+                    visible: placeMouse.containsMouse
+                    text: Strings.T("Trocar a cidade")
+                  }
+                }
+
+                Row {
+                  visible: root.editingLocation
+                  anchors.right: parent.right
+                  spacing: Style.space(6)
+
+                  TextField {
+                    id: locationField
+                    width: Style.space(190)
+                    enabled: !root.savingLocation
+                    placeholderText: Strings.T("Buscar cidade")
+                    font.family: Anatomy.sans
+
+                    onTextChanged: if (root.editingLocation && !root.savingLocation) geocodeDebounce.restart()
+
+                    Keys.onPressed: function(event) {
+                      if (event.key === Qt.Key_Escape) {
+                        root.cancelEditingLocation()
+                        event.accepted = true
+                      } else if (event.key === Qt.Key_Down) {
+                        if (root.suggestionIndex < root.locationSuggestions.length - 1) root.suggestionIndex++
+                        event.accepted = true
+                      } else if (event.key === Qt.Key_Up) {
+                        if (root.suggestionIndex > 0) root.suggestionIndex--
+                        event.accepted = true
+                      } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                        root.commitLocation()
+                        event.accepted = true
+                      }
+                    }
+                  }
+
+                  // Clear back to IP auto-detect. While a committed location is
+                  // loading, this same compact affordance becomes a spinner.
+                  PanelActionButton {
+                    anchors.verticalCenter: parent.verticalCenter
+                    enabled: !root.savingLocation
+                    tooltipText: root.savingLocation ? "" : Strings.T("Usar a localização automática")
+                    foreground: Anatomy.mid
+                    onClicked: root.clearLocation()
+
+                    AnatomyIcon {
+                      anchors.centerIn: parent
+                      path: root.savingLocation ? Anatomy.icons.refresh : Anatomy.icons.close
+                      size: Style.font.subtitle
+                      color: Anatomy.text
+
+                      RotationAnimator on rotation {
+                        running: root.savingLocation
+                        from: 0; to: 360
+                        duration: 800
+                        loops: Animation.Infinite
+                        alwaysRunToEnd: true
+                      }
+                    }
+                  }
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  visible: text !== ""
+                  anchors.right: parent.right
+                  text: root.reportCondition
+                  color: Anatomy.strong
+                  font.family: Anatomy.sans
+                  font.pixelSize: Style.font.subtitle
+                }
+
+                Row {
+                  id: weatherStats
+                  visible: !!root.current
+                  anchors.right: parent.right
+                  spacing: Style.space(20)
+
+                  Stat { label: Strings.T("SENSAÇÃO"); value: root.reportFeels }
+                  Stat { label: Strings.T("UMIDADE"); value: root.reportHumidity }
+                  Stat { label: Strings.T("VENTO"); value: root.reportWind }
+                }
+              }
+            }
+
+            // ---- Geocoding suggestions while the location is being edited.
+            Column {
+              visible: root.editingLocation && !root.savingLocation && root.locationSuggestions.length > 0
+              width: parent.width
+              spacing: 0
+
+              Repeater {
+                model: root.locationSuggestions
+
+                CursorSurface {
+                  required property var modelData
+                  required property int index
+                  width: parent.width
+                  implicitHeight: suggestionRow.implicitHeight + Style.space(12)
+                  hasCursor: index === root.suggestionIndex
+
+                  Row {
+                    id: suggestionRow
+                    anchors.left: parent.left
+                    anchors.leftMargin: Style.space(10)
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(8)
+
+                    AnatomyIcon {
+                      anchors.verticalCenter: parent.verticalCenter
+                      path: Anatomy.icons.pin
+                      size: Style.font.body
+                      color: index === root.suggestionIndex ? Anatomy.hi : Anatomy.mid
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: modelData.name
+                      color: index === root.suggestionIndex ? Anatomy.strong : Anatomy.text
+                      font.family: Anatomy.sans
+                      font.pixelSize: Style.font.body
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      visible: text !== ""
+                      text: modelData.description
+                      color: Anatomy.muted
+                      font.family: Anatomy.sans
+                      font.pixelSize: Style.font.bodySmall
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onPositionChanged: root.suggestionIndex = index
+                    onClicked: root.pickSuggestion(modelData)
+                  }
+                }
+              }
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              visible: !root.current
+              text: Strings.T("Buscando a previsão…")
+              color: Anatomy.muted
+              font.family: Anatomy.sans
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            // ---- Next hours.
+            PanelSeparator {
+              visible: root.hourly.length > 0
+            }
+
+            Column {
+              visible: root.hourly.length > 0
+              width: parent.width
+              spacing: Style.space(10)
+
+              PanelSectionHeader {
+                text: Strings.T("PRÓXIMAS HORAS")
+              }
+
+              Row {
+                id: hourRow
+                width: parent.width
+                readonly property real cellWidth: root.hourly.length > 0 ? width / root.hourly.length : 0
+
+                Repeater {
+                  model: root.hourly
+
+                  Column {
+                    required property var modelData
+                    width: hourRow.cellWidth
+                    spacing: Style.space(5)
+
+                    Text {
+                      textFormat: Text.PlainText
+                      anchors.horizontalCenter: parent.horizontalCenter
+                      text: modelData.hour
+                      color: Anatomy.muted
+                      font.family: Anatomy.mono
+                      font.pixelSize: Style.font.caption
+                    }
+                    AnatomyIcon {
+                      anchors.horizontalCenter: parent.horizontalCenter
+                      path: root.shapeFor(modelData.icon)
+                      size: Style.font.heading
                       strokeWidth: 1.3
                       color: Anatomy.hi
                     }
+                    Text {
+                      textFormat: Text.PlainText
+                      anchors.horizontalCenter: parent.horizontalCenter
+                      text: (root.useImperial ? modelData.tempF : modelData.tempC) + "°"
+                      color: Anatomy.strong
+                      font.family: Anatomy.mono
+                      font.pixelSize: Style.font.bodySmall
+                      font.weight: Font.Medium
+                    }
+                  }
+                }
+              }
+            }
 
-                    Column {
-                      anchors.verticalCenter: parent.verticalCenter
-                      spacing: Style.space(2)
+            // ---- Next days: icon left of the day name and max/min.
+            PanelSeparator {
+              visible: root.forecastDays.length > 0
+            }
 
-                      Text {
-                        textFormat: Text.PlainText
-                        text: root.dayName(modelData.date).toUpperCase()
-                        color: Anatomy.muted
-                        font.family: Anatomy.mono
-                        font.pixelSize: Style.font.caption
-                        font.weight: Font.DemiBold
-                        font.letterSpacing: Anatomy.labelSpacing
+            Column {
+              visible: root.forecastDays.length > 0
+              width: parent.width
+              spacing: Style.space(10)
+
+              PanelSectionHeader {
+                text: Strings.T("PRÓXIMOS DIAS")
+              }
+
+              Row {
+                id: forecastRow
+                width: parent.width
+                readonly property real cellWidth: root.forecastDays.length > 0 ? width / root.forecastDays.length : 0
+
+                Repeater {
+                  model: root.forecastDays
+
+                  Item {
+                    required property var modelData
+                    required property int index
+                    width: forecastRow.cellWidth
+                    height: dayCell.height
+
+                    Row {
+                      id: dayCell
+                      spacing: Style.space(10)
+
+                      AnatomyIcon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        path: root.shapeFor(root.dayIcon(modelData))
+                        size: Style.font.display
+                        strokeWidth: 1.3
+                        color: Anatomy.hi
                       }
 
-                      Row {
-                        spacing: Style.space(6)
+                      Column {
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Style.space(2)
 
                         Text {
                           textFormat: Text.PlainText
-                          text: root.bareTempForDay(modelData, "max")
-                          color: Anatomy.strong
-                          font.family: Anatomy.mono
-                          font.pixelSize: Style.font.body
-                          font.weight: Font.Medium
-                        }
-                        Text {
-                          textFormat: Text.PlainText
-                          text: root.bareTempForDay(modelData, "min")
+                          text: root.dayName(modelData.date).toUpperCase()
                           color: Anatomy.muted
                           font.family: Anatomy.mono
-                          font.pixelSize: Style.font.body
+                          font.pixelSize: Style.font.caption
+                          font.weight: Font.DemiBold
+                          font.letterSpacing: Anatomy.labelSpacing
+                        }
+
+                        Row {
+                          spacing: Style.space(6)
+
+                          Text {
+                            textFormat: Text.PlainText
+                            text: root.bareTempForDay(modelData, "max")
+                            color: Anatomy.strong
+                            font.family: Anatomy.mono
+                            font.pixelSize: Style.font.body
+                            font.weight: Font.Medium
+                          }
+                          Text {
+                            textFormat: Text.PlainText
+                            text: root.bareTempForDay(modelData, "min")
+                            color: Anatomy.muted
+                            font.family: Anatomy.mono
+                            font.pixelSize: Style.font.body
+                          }
                         }
                       }
                     }
